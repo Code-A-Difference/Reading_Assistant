@@ -1023,8 +1023,38 @@
       return word.toLocaleLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^\p{L}\p{N}]/gu, "");
     }
 
+    // Chinese, Japanese, Thai and similar scripts do not put spaces between words.
+    const NO_SPACE_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+    const wordSegmenter = window.Intl && typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "word" }) : null;
+
     function wordsIn(sentence) {
-      return sentence.trim().split(/\s+/).filter(Boolean);
+      const words = sentence.trim().split(/\s+/).filter(Boolean);
+      return NO_SPACE_SCRIPT.test(sentence) ? words.flatMap(splitUnspacedWords) : words;
+    }
+
+    function splitUnspacedWords(chunk) {
+      if (!NO_SPACE_SCRIPT.test(chunk)) return [chunk];
+      const parts = wordSegmenter ? [...wordSegmenter.segment(chunk)].map(part => part.segment) : Array.from(chunk);
+      const words = [];
+      let opening = "";
+      for (const part of parts) {
+        if (/[\p{L}\p{N}]/u.test(part)) {
+          words.push(opening + part);
+          opening = "";
+        } else if (words.length && !opening && !/^[\p{Ps}\p{Pi}]/u.test(part)) words[words.length - 1] += part;
+        else opening += part;
+      }
+      if (opening) words.push(opening);
+      return words;
+    }
+
+    // For each word, whether the text has a space after it.
+    function spacesAfter(sentence, words) {
+      let from = 0;
+      return words.map(word => {
+        from = sentence.indexOf(word, from) + word.length;
+        return /\s/.test(sentence.charAt(from));
+      });
     }
 
     function graphemes(text) {
@@ -1033,7 +1063,7 @@
     }
 
     function wordCore(word) {
-      const match = word.match(/^([^\p{L}\p{N}]*)([\p{L}\p{N}’‘'-]+)([^\p{L}\p{N}]*)$/u);
+      const match = word.match(/^([^\p{L}\p{N}]*)([\p{L}\p{N}\p{M}’‘'-]+)([^\p{L}\p{N}]*)$/u);
       return match ? match[2] : word;
     }
 
@@ -1076,19 +1106,38 @@
     }
 
     function splitIntoSentences(text) {
-      const matches = text.match(/[^.!?]+[.!?]+["'”’)\]]*|[^.!?]+$/g) || [];
+      // A full stop only ends a sentence when a space follows it, so $3.50 and 2.1 stay whole.
+      // Chinese, Japanese, Hindi, Urdu and Arabic marks are included.
+      const endings = /(?:[.!?…؟۔।॥]+["'”’»)\]]*(?=\s|$))|(?:[。！？｡]+["'”’」』）)\]]*)/gu;
+      const segments = [];
+      let start = 0;
+      for (const match of text.matchAll(endings)) {
+        const end = match.index + match[0].length;
+        segments.push(text.slice(start, end));
+        start = end;
+      }
+      if (start < text.length) segments.push(text.slice(start));
       const output = [];
       let pending = "";
-      for (const segment of matches) {
+      segments.forEach((segment, index) => {
         const combined = pending + segment;
-        if (/\b(?:Mr|Mrs|Ms|Dr|Prof|St|vs|etc)\.\s*$/i.test(combined)) {
+        const next = segments[index + 1] || "";
+        const joinsNext = next && (
+          /\b(?:Mr|Mrs|Ms|Dr|Prof|St|vs|e\.g|i\.e)\.\s*$/i.test(combined) ||
+          /(?:^|[^\p{L}])(?:\p{Lu}\.){2,}$/u.test(combined) ||               // U.S. Army
+          /(?:^|[^\p{L}.])(?:\p{L}\.){2,}$/u.test(combined) && /^\s*\p{Ll}/u.test(next) || // 5 p.m. today
+          /\betc\.$/i.test(combined) && /^\s*\p{Ll}/u.test(next) ||
+          /(?:^|\s)[B-HJ-Z]\.$/.test(combined) ||                           // J. Smith
+          /[」』]$/.test(combined) && /^と/.test(next) ||                     // 「はい！」と言った
+          !/\p{L}/u.test(combined)                                          // "1." or "..." on its own
+        );
+        if (joinsNext) {
           pending = combined;
         } else {
           output.push(combined.trim());
           pending = "";
         }
-      }
-      if (pending) output.push(pending.trim());
+      });
       return output.filter(Boolean);
     }
 
@@ -1129,7 +1178,7 @@
     function updateTextCount() {
       elements.finishFeedback.hidden = true;
       const text = elements.text.value.trim();
-      const words = text ? (text.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) || []).length : 0;
+      const words = !text ? 0 : NO_SPACE_SCRIPT.test(text) ? wordsIn(text).length : (text.match(/[\p{L}\p{N}\p{M}]+(?:['’][\p{L}\p{N}\p{M}]+)*/gu) || []).length;
       const paragraphs = text ? text.split(/\r?\n[\t ]*\r?\n/).filter(part => part.trim()).length : 0;
       elements.count.textContent = words + " " + (words === 1 ? "word" : "words") + " · " + paragraphs + " " + (paragraphs === 1 ? "paragraph" : "paragraphs");
     }
@@ -1275,12 +1324,14 @@
       void elements.reader.offsetWidth;
       elements.reader.classList.add("is-entering");
       elements.voiceLive.checked = elements.voiceInit.checked;
-      elements.reader.scrollIntoView({
+      renderActiveLayout();
+      // On a phone, start at the listen button so the text is on screen straight away.
+      const phone = window.matchMedia("(max-width: 560px)").matches;
+      (phone ? elements.reader.querySelector(".transport") : elements.reader).scrollIntoView({
         behavior: reduceMotionEnabled() ? "auto" : "smooth",
         block: "start"
       });
-      renderActiveLayout();
-      elements.reader.querySelector("#reader-title").focus();
+      elements.reader.querySelector("#reader-title").focus({ preventScroll: true });
       announceCurrentSentence();
       if (elements.voiceLive.checked) setVoiceEnabled(true);
       else setVoiceEnabled(false);
@@ -1291,7 +1342,7 @@
         container.appendChild(document.createTextNode(word));
         return;
       }
-      const match = word.match(/^([^\p{L}\p{N}]*)([\p{L}\p{N}’‘'-]+)([^\p{L}\p{N}]*)$/u);
+      const match = word.match(/^([^\p{L}\p{N}]*)([\p{L}\p{N}\p{M}’‘'-]+)([^\p{L}\p{N}]*)$/u);
       if (!match) {
         container.appendChild(document.createTextNode(word));
         return;
@@ -1341,6 +1392,7 @@
           if (animateSentenceArrival) sentence.classList.add("focus-arrival");
           sentence.setAttribute("aria-current", "true");
           const words = wordsIn(sentenceText);
+          const spaced = spacesAfter(sentenceText, words);
           words.forEach((word, wordIndex) => {
             const wordSpan = document.createElement("span");
             wordSpan.className = "word-span";
@@ -1364,11 +1416,12 @@
             }
             appendWordMarkup(wordSpan, word, elements.bionic.checked, true);
             sentence.appendChild(wordSpan);
-            if (wordIndex < words.length - 1) sentence.appendChild(document.createTextNode(" "));
+            if (spaced[wordIndex]) sentence.appendChild(document.createTextNode(" "));
           });
         } else {
           if (elements.dim.checked) sentence.classList.add("dimmed");
           const words = wordsIn(sentenceText);
+          const spaced = spacesAfter(sentenceText, words);
           words.forEach((word, wordIndex) => {
             const wordSpan = document.createElement("span");
             wordSpan.className = "word-span";
@@ -1380,7 +1433,7 @@
             if (selectedWord && selectedWord.sentenceId === sentenceId(activeParagraphIndex, sentenceIndex) && selectedWord.wordIndex === wordIndex) wordSpan.classList.add("selected-word");
             appendWordMarkup(wordSpan, word, elements.bionic.checked);
             sentence.appendChild(wordSpan);
-            if (wordIndex < words.length - 1) sentence.appendChild(document.createTextNode(" "));
+            if (spaced[wordIndex]) sentence.appendChild(document.createTextNode(" "));
           });
         }
         elements.display.appendChild(sentence);
@@ -1485,11 +1538,13 @@
       if (!Number.isInteger(sentenceIndex) || sentenceIndex < 0 || sentenceIndex >= paragraphsData[activeParagraphIndex].length) return;
       const words = wordsIn(paragraphsData[activeParagraphIndex][sentenceIndex]);
       if (!Number.isInteger(wordIndex) || wordIndex < 0 || wordIndex >= words.length) return;
+      const changedSentence = sentenceIndex !== activeSentenceIndex;
       activeSentenceIndex = sentenceIndex;
       clearWordSelection();
       const word = wordCore(words[wordIndex]);
       selectedWord = { sentenceId: currentSentenceId(), wordIndex, word };
       renderActiveLayout();
+      if (changedSentence) moveReadAloud();
       elements.pronounce.focus();
       announce("Selected " + word + ". Choose How to pronounce for pronunciation, syllables, and rhymes.");
     }
@@ -1535,7 +1590,7 @@
       animateSentenceArrival = false;
       revealActiveSentence();
       if (!readAloudActive) announceCurrentSentence();
-      if (readAloudActive && !readAloudPaused) speakCurrentSentence();
+      moveReadAloud();
     }
 
     function navigatePrevious() {
@@ -1554,7 +1609,7 @@
       animateSentenceArrival = false;
       revealActiveSentence();
       if (!readAloudActive) announceCurrentSentence();
-      if (readAloudActive && !readAloudPaused) speakCurrentSentence();
+      moveReadAloud();
     }
 
     function showConfetti() {
@@ -1811,8 +1866,13 @@
       return bestTranscript;
     }
 
+    function spokenWordsIn(transcript) {
+      const heard = NO_SPACE_SCRIPT.test(transcript) ? wordsIn(transcript).join(" ") : transcript;
+      return (heard.match(/[\p{L}\p{N}\p{M}]+(?:[’‘'-][\p{L}\p{N}\p{M}]+)*/gu) || []).map(normalizeWord).filter(Boolean);
+    }
+
     function scoreSpeechTranscript(transcript) {
-      const spokenWords = (transcript.match(/[\p{L}\p{N}]+(?:[’‘'-][\p{L}\p{N}]+)*/gu) || []).map(normalizeWord).filter(Boolean);
+      const spokenWords = spokenWordsIn(transcript);
       const targets = currentWords().map(normalizeWord);
       let cursor = Math.max(0, lastSpokenWordIndex + 1);
       let score = 0;
@@ -1841,7 +1901,7 @@
     }
 
     function processSpeechInput(transcript, isFinal = false) {
-      const spokenWords = (transcript.match(/[\p{L}\p{N}]+(?:[’‘'-][\p{L}\p{N}]+)*/gu) || []).map(normalizeWord).filter(Boolean);
+      const spokenWords = spokenWordsIn(transcript);
       const targetWords = currentWords();
       const normalizedTargets = targetWords.map(normalizeWord);
       const preview = new Map();
@@ -2214,6 +2274,7 @@
       }
       const token = ++utteranceToken;
       window.speechSynthesis.cancel();
+      window.speechSynthesis.resume(); // a paused browser voice would otherwise stay silent
       const utterance = new SpeechSynthesisUtterance(paragraphsData[activeParagraphIndex][activeSentenceIndex]);
       utterance.lang = elements.language.value;
       utterance.rate = Number(elements.rate.value);
@@ -2253,6 +2314,19 @@
       elements.stopAloud.hidden = false;
     }
 
+    // Call when the sentence, voice or speed changes, so the voice never carries on with the old one.
+    function moveReadAloud() {
+      if (!readAloudActive) return;
+      if (!readAloudPaused) {
+        speakCurrentSentence();
+        return;
+      }
+      utteranceToken++;
+      hasUtterance = false;
+      window.speechSynthesis.cancel();
+      setSpeechPreview(new Map());
+    }
+
     function startReadAloud() {
       readAloudActive = true;
       readAloudPaused = false;
@@ -2282,7 +2356,10 @@
       hasUtterance = false;
       utteranceToken++;
       setSpeechPreview(new Map());
-      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+      if ("speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.resume();
+      }
       elements.readAloud.textContent = "▶ Read aloud";
       elements.pauseAloud.hidden = true;
       elements.stopAloud.hidden = true;
@@ -2341,7 +2418,7 @@
         availableVoices.find(voice => voice.lang.toLowerCase().startsWith(elements.language.value.slice(0, 2).toLowerCase())) ||
         null;
       saveSettings();
-      if (readAloudActive && !readAloudPaused) speakCurrentSentence();
+      moveReadAloud();
     });
     elements.prev.addEventListener("click", navigatePrevious);
     elements.next.addEventListener("click", () => navigateNext(false));
@@ -2392,7 +2469,7 @@
     elements.rate.addEventListener("input", () => {
       elements.rateValue.textContent = Number(elements.rate.value).toFixed(2).replace(/0$/, "") + "×";
       saveSettings();
-      if (readAloudActive && !readAloudPaused) speakCurrentSentence();
+      moveReadAloud();
     });
     const displaySettings = [elements.textSize, elements.font, elements.theme, elements.line, elements.letter, elements.word, elements.dim, elements.bionic, elements.settingsSize, elements.characterHighlight, elements.reduceMotion, elements.confetti, elements.victorySound];
     const updateDisplaySetting = (control) => {
